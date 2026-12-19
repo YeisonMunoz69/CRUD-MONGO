@@ -1,210 +1,213 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
+"""Ejercicio aislado. Cada ejecución crea y retira sus propios procesos mongod."""
 
-"""
-Script para probar la tolerancia a fallos del backend de MongoDB con replicación.
-Automatiza el proceso de apagar y reiniciar el nodo primario para probar la alta disponibilidad.
-"""
-
-from mongodb_backend import MongoDBBackend
-import time
-import random
-import subprocess
-import signal
+import argparse
 import os
-import sys
-import platform
-from datetime import datetime
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+from contextlib import ExitStack
+from pathlib import Path
+from uuid import uuid4
 
-# Rutas de configuración para los nodos MongoDB
-NODO1_CONFIG = "/Users/Mac/Desktop/BD-DISTRIBUIDAS/data/nodo1/nodo1.yaml"
-NODO2_CONFIG = "/Users/Mac/Desktop/BD-DISTRIBUIDAS/data/nodo2/nodo2.yaml"
+from bson import ObjectId
+from pymongo import MongoClient, ReadPreference
+from pymongo.errors import PyMongoError
 
-def timestamp():
-    """Devuelve la hora actual formateada"""
-    return datetime.now().strftime("%H:%M:%S.%f")[:-3]
+from mongodb_backend import EscrituraPendiente, MongoDBBackend
 
-def iniciar_servidor_mongo(config_path):
-    """Inicia un servidor MongoDB con la configuración dada"""
-    print(f"[{timestamp()}] Iniciando servidor MongoDB con config: {config_path}")
-    try:
-        # Ejecutar en segundo plano (detached) - ajustar según el sistema operativo
-        if platform.system() == "Windows":
-            # En Windows, usar start para ejecutar en una nueva ventana
-            return subprocess.Popen(
-                f'start mongod --config "{config_path}"',
-                shell=True
-            )
-        else:
-            # En macOS/Linux, usar nohup para desacoplar del terminal
-            return subprocess.Popen(
-                f'mongod --config "{config_path}"',
-                shell=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                preexec_fn=os.setsid
-            )
-    except Exception as e:
-        print(f"[{timestamp()}] Error al iniciar MongoDB: {str(e)}")
-        return None
 
-def detener_servidor_mongo(proceso):
-    """Detiene un servidor MongoDB iniciado como subproceso"""
-    if proceso is None:
-        return
-    
-    print(f"[{timestamp()}] Deteniendo servidor MongoDB...")
-    try:
-        if platform.system() == "Windows":
-            proceso.terminate()
-        else:
-            # En macOS/Linux, matar todo el grupo de procesos
-            os.killpg(os.getpgid(proceso.pid), signal.SIGTERM)
-        print(f"[{timestamp()}] Servidor MongoDB detenido correctamente")
-    except Exception as e:
-        print(f"[{timestamp()}] Error al detener MongoDB: {str(e)}")
-
-def detener_nodo_por_puerto(puerto):
-    """Detiene un proceso MongoDB por su número de puerto"""
-    print(f"[{timestamp()}] Buscando y deteniendo el proceso MongoDB en puerto {puerto}...")
-    try:
-        if platform.system() == "Windows":
-            # En Windows, usar taskkill para terminar el proceso
-            cmd = f'for /f "tokens=5" %a in (\'netstat -ano ^| findstr :{puerto}\') do taskkill /F /PID %a'
-            subprocess.run(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        else:
-            # En macOS/Linux, usar lsof y kill
-            cmd = f"lsof -i :{puerto} | grep mongod | awk '{{print $2}}' | xargs kill -9"
-            subprocess.run(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        print(f"[{timestamp()}] Servidor en puerto {puerto} detenido")
-    except Exception as e:
-        print(f"[{timestamp()}] Error al detener servidor en puerto {puerto}: {str(e)}")
-
-def ejecutar_operaciones(backend, ciclos=5):
-    """Ejecuta un conjunto de operaciones CRUD en MongoDB"""
-    for contador in range(1, ciclos + 1):
+def esperar(consulta, descripcion, segundos=60):
+    limite = time.monotonic() + segundos
+    ultimo_error = None
+    while time.monotonic() < limite:
         try:
-            print(f"\n[{timestamp()}] === CICLO DE OPERACIONES #{contador} ===")
-            
-            # 1. Crear un nuevo usuario
-            nuevo_id = backend.create_user({
-                "nombre": f"Usuario_Ciclo_{contador}",
-                "timestamp": timestamp(),
-                "valor": random.randint(1, 1000)
-            })
-            print(f"[{timestamp()}] Creado usuario con ID: {nuevo_id}")
-            
-            # 2. Leer un usuario aleatorio existente
-            todos = backend.read_all_users()
-            if todos:
-                usuario_aleatorio = random.choice(todos)
-                id_aleatorio = usuario_aleatorio["_id"]
-                print(f"[{timestamp()}] Leyendo usuario aleatorio con ID: {id_aleatorio}")
-                usuario = backend.read_user(id_aleatorio)
-                print(f"[{timestamp()}] Usuario leído: {usuario['nombre']} (valor: {usuario.get('valor', 'N/A')})")
-                
-                # 3. Actualizar ese usuario
-                nuevo_valor = random.randint(1000, 2000)
-                backend.update_user(id_aleatorio, {"valor": nuevo_valor, "ultima_actualizacion": timestamp()})
-                print(f"[{timestamp()}] Usuario actualizado con nuevo valor: {nuevo_valor}")
-            
-            # 4. Contar usuarios
-            total = len(backend.read_all_users())
-            print(f"[{timestamp()}] Total de usuarios en la base de datos: {total}")
-            
-            # Esperar antes del siguiente ciclo
-            time.sleep(2)
-            
-        except Exception as e:
-            # Cuando falla el nodo primario, se producirá un error temporal
-            print(f"[{timestamp()}] ERROR DETECTADO: {str(e)}")
-            print(f"[{timestamp()}] Esperando reconexión automática...")
-            time.sleep(5)  # Esperar a que el sistema se recupere
+            resultado = consulta()
+            if resultado:
+                return resultado
+        except PyMongoError as error:
+            ultimo_error = error
+        time.sleep(0.25)
+    raise TimeoutError(f"No se pudo comprobar {descripcion}.") from ultimo_error
+
+
+def puertos_libres(cantidad):
+    with ExitStack() as stack:
+        sockets = [stack.enter_context(socket.socket()) for _ in range(cantidad)]
+        for sock in sockets:
+            sock.bind(("127.0.0.1", 0))
+        return [sock.getsockname()[1] for sock in sockets]
+
+
+class Nodo:
+    def __init__(self, binario, carpeta, puerto, conjunto):
+        self.puerto = puerto
+        self.host = f"localhost:{puerto}"
+        self.carpeta = carpeta / str(puerto)
+        self.carpeta.mkdir()
+        self.proceso = None
+        self.comando = [
+            binario, "--bind_ip", "127.0.0.1", "--port", str(puerto),
+            "--replSet", conjunto, "--dbpath", str(self.carpeta),
+            "--logpath", str(carpeta / f"{puerto}.log"), "--logappend",
+            "--wiredTigerCacheSizeGB", "0.25", "--oplogSize", "64",
+        ]
+
+    def directo(self):
+        return MongoClient("127.0.0.1", self.puerto, directConnection=True,
+                           serverSelectionTimeoutMS=1000, socketTimeoutMS=5000)
+
+    def verificar(self, cliente):
+        if self.proceso is None or self.proceso.poll() is not None:
+            raise RuntimeError(f"El proceso local de {self.host} no está activo.")
+        if cliente.admin.command("serverStatus")["pid"] != self.proceso.pid:
+            raise RuntimeError(f"{self.host} no pertenece a este laboratorio.")
+
+    def iniciar(self):
+        if self.proceso is not None and self.proceso.poll() is None:
+            raise RuntimeError("El proceso ya se está ejecutando.")
+        self.proceso = subprocess.Popen(
+            self.comando, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        with self.directo() as cliente:
+            def listo():
+                self.verificar(cliente)
+                return True
+            esperar(listo, f"el arranque de {self.host}", 30)
+
+    def detener(self):
+        proceso = self.proceso
+        if proceso is None or proceso.poll() is not None:
+            return
+        try:
+            with self.directo() as cliente:
+                self.verificar(cliente)
+                cliente.admin.command("shutdown", force=True, timeoutSecs=1)
+        except (PyMongoError, RuntimeError):
+            # MongoDB suele cerrar el socket antes de enviar una respuesta.
+            pass
+        try:
+            proceso.wait(timeout=12)
+        except subprocess.TimeoutExpired:
+            # Usar exclusivamente el identificador devuelto por Popen.
+            proceso.terminate()
+            try:
+                proceso.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                proceso.kill()
+                proceso.wait(timeout=5)
+
+
+def obtener_primario(nodos):
+    for nodo in nodos:
+        if nodo.proceso.poll() is not None:
+            continue
+        with nodo.directo() as cliente:
+            nodo.verificar(cliente)
+            if cliente.admin.command("hello").get("isWritablePrimary"):
+                return nodo
+    return None
+
+
+def estado_estable(nodos, ausente=None):
+    primario = obtener_primario(nodos)
+    if not primario or primario is ausente:
+        return None
+    with primario.directo() as cliente:
+        estado = cliente.admin.command("replSetGetStatus")
+    miembros = {m["name"]: m for m in estado["members"]}
+    if set(miembros) != {n.host for n in nodos}:
+        return None
+    for nodo in nodos:
+        miembro = miembros[nodo.host]
+        if nodo is ausente:
+            if miembro["health"] != 0:
+                return None
+        elif miembro["stateStr"] not in ("PRIMARY", "SECONDARY", "ARBITER"):
+            return None
+    return primario, estado
+
+
+def verificar_copias(nodos_datos, clave, cantidad):
+    for nodo in nodos_datos:
+        with nodo.directo() as cliente:
+            usuarios = cliente.prueba.usuarios.with_options(
+                read_preference=ReadPreference.SECONDARY_PREFERRED
+            )
+            if usuarios.count_documents({"_id": clave}) != cantidad:
+                return False
+    return True
+
+
+def ejercicio(nodos, conjunto, espera_ms):
+    miembros = [
+        {"_id": i, "host": n.host, "priority": 2 if i == 0 else 1}
+        for i, n in enumerate(nodos[:3])
+    ]
+    if len(nodos) == 4:
+        miembros.append({"_id": 3, "host": nodos[3].host, "arbiterOnly": True})
+    with nodos[0].directo() as cliente:
+        cliente.admin.command("replSetInitiate", {"_id": conjunto, "members": miembros})
+    original, estado = esperar(lambda: estado_estable(nodos), "el conjunto inicial")
+    print("Primario inicial:", original.host, "| Votos necesarios:", estado["majorityVoteCount"],
+          "| Confirmaciones:", estado["writeMajorityCount"], flush=True)
+    db = MongoDBBackend(hosts=[n.host for n in nodos[:3]], replica_set=conjunto,
+                        db_name="prueba", collection_name="usuarios", write_timeout_ms=espera_ms)
+    try:
+        lina = db.create_user({"nombre": "Lina Demo", "telefono": "0000"})
+        if not db.update_user(lina, {"telefono": "0001"}):
+            raise RuntimeError("No se encontró la ficha inicial.")
+        esperar(lambda: verificar_copias(nodos[:3], ObjectId(lina), 1), "la primera inserción")
+        # Volver a consultar el rol justo antes de apagar el proceso propio.
+        original = esperar(lambda: obtener_primario(nodos), "el primario actual")
+        print("Se detiene el primario detectado:", original.host, flush=True)
+        original.detener()
+        nuevo, _ = esperar(lambda: estado_estable(nodos, original), "la elección del nuevo primario")
+        print("Nuevo primario:", nuevo.host, flush=True)
+        if db.read_user(lina)["telefono"] != "0001":
+            raise RuntimeError("El nuevo primario no devolvió el cambio.")
+        try:
+            vera = db.create_user({"nombre": "Vera Demo"})
+            print("Escritura confirmada por mayoría.", flush=True)
+        except EscrituraPendiente as exc:
+            vera = exc.ids[0]
+            print(exc, flush=True)
+            if exc.visibles != 1 or len(nodos) != 4:
+                raise
+        original.iniciar()
+        esperar(lambda: estado_estable(nodos), "la reincorporación")
+        esperar(lambda: verificar_copias(nodos[:3], ObjectId(vera), 1), "la segunda inserción")
+        if len(db.find_users_by_name("Vera Demo")) != 1:
+            raise RuntimeError("Se esperaba una sola ficha de Vera.")
+        print("Recuperación verificada en los tres nodos de datos. Una ficha de Vera.")
+    finally:
+        db.close_connection()
+
 
 def main():
-    print(f"[{timestamp()}] Iniciando prueba automatizada de tolerancia a fallos...")
-    print(f"[{timestamp()}] Conectando a conjunto de réplicas MongoDB...")
-    
-    backend = None
-    nodo1_proceso = None
-    
-    try:
-        # Inicializar conexión
-        backend = MongoDBBackend()
-        print(f"[{timestamp()}] Conexión exitosa al conjunto de réplicas")
-        
-        # Crear usuarios de prueba
-        print(f"[{timestamp()}] Creando usuarios de prueba...")
-        usuarios_prueba = [
-            {"nombre": f"Usuario_Test_{i}", "valor": random.randint(1, 1000)}
-            for i in range(1, 6)
-        ]
-        
-        ids = backend.create_many_users(usuarios_prueba)
-        print(f"[{timestamp()}] Creados {len(ids)} usuarios de prueba")
-        
-        # Mostrar todos los usuarios
-        print(f"[{timestamp()}] Listando todos los usuarios antes de la prueba:")
-        todos = backend.read_all_users()
-        for usuario in todos:
-            print(f"  - {usuario['_id']}: {usuario.get('nombre')} (valor: {usuario.get('valor', 'N/A')})")
-        
-        print("\n" + "="*80)
-        print("PRUEBA AUTOMATIZADA DE TOLERANCIA A FALLOS")
-        print("1. Ejecutando operaciones iniciales (5 ciclos)")
-        print("2. Detendremos automáticamente el nodo primario (puerto 27017)")
-        print("3. Continuaremos las operaciones con el nuevo nodo primario (10 ciclos)")
-        print("4. Reiniciaremos el nodo original")
-        print("5. Ejecutaremos operaciones finales (5 ciclos)")
-        print("="*80 + "\n")
-        
-        input("Presione Enter para comenzar la prueba automatizada...")
-        
-        # Fase 1: Operaciones iniciales
-        print(f"\n[{timestamp()}] FASE 1: Ejecutando operaciones iniciales con todos los nodos activos...")
-        ejecutar_operaciones(backend, ciclos=5)
-        
-        # Fase 2: Detener el nodo primario (27017)
-        print(f"\n[{timestamp()}] FASE 2: Deteniendo el nodo primario (puerto 27017)...")
-        detener_nodo_por_puerto(27017)
-        print(f"[{timestamp()}] Esperando a que el sistema elija un nuevo nodo primario...")
-        time.sleep(10)  # Dar tiempo para que otro nodo sea elegido como primario
-        
-        # Fase 3: Operaciones con el nodo primario caído
-        print(f"\n[{timestamp()}] FASE 3: Ejecutando operaciones con el nodo primario original caído...")
-        ejecutar_operaciones(backend, ciclos=10)
-        
-        # Fase 4: Reiniciar el nodo original
-        print(f"\n[{timestamp()}] FASE 4: Reiniciando el nodo primario original...")
-        nodo1_proceso = iniciar_servidor_mongo(NODO1_CONFIG)
-        print(f"[{timestamp()}] Esperando a que el nodo se sincronice con el conjunto de réplicas...")
-        time.sleep(20)  # Dar tiempo para que el nodo se una al conjunto de réplicas
-        
-        # Fase 5: Operaciones finales
-        print(f"\n[{timestamp()}] FASE 5: Ejecutando operaciones finales con todos los nodos activos nuevamente...")
-        ejecutar_operaciones(backend, ciclos=5)
-        
-        print(f"\n[{timestamp()}] PRUEBA COMPLETADA CON ÉXITO!")
-        print(f"[{timestamp()}] El sistema demostró tolerancia a fallos durante la caída del nodo primario")
-        
-    except KeyboardInterrupt:
-        print(f"\n[{timestamp()}] Prueba interrumpida por el usuario")
-    except Exception as e:
-        print(f"\n[{timestamp()}] Error en la prueba: {str(e)}")
-    finally:
-        # Cerrar la conexión y asegurar que el nodo 1 esté ejecutándose al finalizar
-        try:
-            if backend:
-                print(f"[{timestamp()}] Cerrando conexión...")
-                backend.close_connection()
-            
-            if nodo1_proceso is None:
-                print(f"[{timestamp()}] Reiniciando el nodo primario original para dejarlo en estado activo...")
-                iniciar_servidor_mongo(NODO1_CONFIG)
-                
-            print(f"[{timestamp()}] Prueba finalizada.")
-        except:
-            pass
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mongod", default=os.getenv("MONGOD_BIN", "mongod"),
+                        help="Ejecutable mongod o ruta completa.")
+    parser.add_argument("--arbitro", action="store_true", help="Añadir un cuarto miembro sin datos.")
+    parser.add_argument("--espera-ms", type=int, default=3000,
+                        help="Plazo para confirmar una escritura por mayoría.")
+    args = parser.parse_args()
+    binario = shutil.which(args.mongod)
+    if binario is None:
+        parser.error("No se encontró mongod. Instala MongoDB Server o indica --mongod RUTA.")
+    if args.espera_ms < 1:
+        parser.error("--espera-ms debe ser positivo.")
+    conjunto = "laboratorio_" + uuid4().hex[:12]
+    with tempfile.TemporaryDirectory(prefix="crud-mongo-") as directorio, ExitStack() as limpieza:
+        nodos = [Nodo(binario, Path(directorio), p, conjunto)
+                 for p in puertos_libres(4 if args.arbitro else 3)]
+        for nodo in nodos:
+            limpieza.callback(nodo.detener)
+            nodo.iniciar()
+        ejercicio(nodos, conjunto, args.espera_ms)
+
 
 if __name__ == "__main__":
     main()
